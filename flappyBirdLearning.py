@@ -1,34 +1,31 @@
 # flappyBirdLearning.py
 # Ryan Godburn and Yung Brinney - CSCI 6660
-# Install once with Python 3.12
-# python -m pip install flappy-bird-gymnasium==0.4.0 gymnasium==0.29.1
+# python -m pip install flappy-bird-gymnasium gymnasium
 
-"""Compare TD(0), Direct Evaluation, and Q-Learning on Flappy Bird.
-
-Evaluates a fixed flapping heuristic with both TD(0) and every-visit Monte Carlo
-(direct evaluation) over 1,000 shared training layouts, trains an off-policy
-Q-learning agent with action-specific state features on those same layouts, and
-benchmarks both policies greedily on 100 fresh held-out test layouts.
+"""
+Compare TD(0), Direct Evaluation, and Q-Learning on Flappy Bird.
 """
 
-# =============================================================================
+#
 # Environment & RL Overview
-# =============================================================================
+#
 # Actions:
 #   0 = Idle (do nothing; gravity accelerates the bird downward)
 #   1 = Flap (reset vertical velocity to a fixed upward impulse)
 #
 # State Representations:
 #   - Fixed-policy evaluation (getState): 3-tuple (dx_bin, dy_bin, velocity_y)
-#     with 16-pixel bins (floor for dx, ceil for dy) and exact integer velocity.
+#     with 8-pixel bins (floor for dx, ceil for dy) and exact integer velocity.
 #   - Q-learning (QLearningAgent.getKeys): pair of action-specific keys
-#     (idle_key, flap_key) using 4 horizontal pipe phases and 8-pixel height bins:
-#       * idle_key = (phase, projected_dy_bin, velocity // 2, 0)
-#         Projects clearance 2 frames ahead (dy - 2 * velocity) since idling keeps
-#         current momentum.
-#       * flap_key = (phase, current_dy_bin, 0, 1)
-#         Drops incoming velocity because flapping overwrites vertical speed,
-#         letting flap experience generalize across all incoming speeds.
+#     (idle_key, flap_key) using 4 horizontal pipe phases and clearance heights
+#     in 8-pixel bins clamped to [-8, 18]:
+#       * idle_key = (phase, projected_height_bin, velocity // 2)
+#         Idling keeps the bird's momentum, so the idle key bins the clearance
+#         projected 2 frames ahead, dy - 2 * velocity (falling shrinks it, rising
+#         grows it), and also includes coarse velocity.
+#       * flap_key = (phase, height_bin)
+#         Flapping resets vertical speed to -9, so the flap key bins the current
+#         clearance and ignores incoming velocity, sharing experience across speeds.
 #
 # Rewards (FlappyBird-v0 built-in reward schedule):
 #   +0.1  each frame the bird stays alive
@@ -41,26 +38,30 @@ benchmarks both policies greedily on 100 fresh held-out test layouts.
 #   - info["score"] holds the total number of pipes cleared so far in the episode.
 #   - Episodes end when terminated (crash) or truncated (hitting score_limit=1000).
 #
-# Policies & Learners:
+# Policies & Learners (update rules follow Lecture 11, Reinforcement Learning II):
 #   - Fixed policy (flapRule): deterministic heuristic that flaps when vertical
-#     clearance is <= 16 px (dy_bin <= 1) and downward speed is >= 4 px/frame.
-#   - TD(0) (TDAgent): online policy evaluation for flapRule; updates V(s) every
-#     frame using a fixed step size (ALPHA) toward r + gamma * V(s').
+#     clearance is <= 16 px (dy_bin <= 2) and downward speed is >= 4 px/frame.
+#   - TD(0) (TDAgent): temporal difference value learning for flapRule. After every
+#     transition, sample = r + gamma * V(s') and
+#     V(s) <- (1 - alpha) * V(s) + alpha * sample.
 #   - Direct Evaluation (DirectEvaluationAgent): every-visit Monte Carlo evaluation
 #     for flapRule; averages exact discounted episode returns after each flight.
-#   - Q-Learning (QLearningAgent): off-policy control; acts from a per-episode
-#     snapshot (play_values) while updating the live table (q_values) every frame
-#     toward r + gamma * max_a' Q(s', a').
+#   - Q-Learning (QLearningAgent): off-policy, sample-based Q-value iteration.
+#     After every transition, sample = r + gamma * max_a' Q(s', a') and
+#     Q(s, a) <- (1 - alpha) * Q(s, a) + alpha * sample. Explores epsilon-greedily on
+#     the current Q-values: each frame, act randomly with probability epsilon,
+#     otherwise take argmax_a Q(s, a).
 #
-# Key Hyperparameters & Decay Schedules:
-#   - ALPHA (0.30): constant step size for TD(0).
-#   - Q-learning step size: per-(state, action) decay 0.4 / sqrt(1 + visits / 20)
-#     so frequently visited pairs stabilize while newly seen pairs adapt quickly.
+# Key Hyperparameters:
+#   - ALPHA (0.30): learning rate (alpha) for TD(0).
+#   - Q_ALPHA (0.15): learning rate (alpha) for Q-learning.
 #   - DISCOUNT (0.98): discount factor (gamma) weighting future rewards vs. immediate.
-#   - INITIAL_Q (5.0): optimistic default Q(s, a) near the steady-survival return
-#     (~0.1 / (1 - 0.98) = 5.0) to encourage early exploration of untried actions.
-#   - Q-learning epsilon: inverse-quadratic decay 0.25 / (1 + (ep - 1) / 50)^2
-#     (starts at 0.25 and decays smoothly toward 0 during training; 0.0 in testing).
+#   - INITIAL_Q (5.0): optimistic starting Q(s, a) near the steady-survival return
+#     (~0.1 / (1 - 0.98) = 5.0), so untried actions look good until they are tried
+#     ("optimism in the face of uncertainty", the idea behind exploration functions).
+#   - EPSILON (0.25) and EPSILON_DECAY (0.96): epsilon is lowered over time as
+#     EPSILON * EPSILON_DECAY^(ep - 1): 0.25 at episode 1, ~0.004 by episode 100,
+#     and effectively 0 after ~150 episodes; 0.0 in testing.
 # =============================================================================
 
 # Imports
@@ -81,12 +82,15 @@ TEST_SEED = 6_310_000                 # Disjoint starting seed for held-out eval
 TEST_EPISODES = 100                   # Number of fresh test layouts for final benchmarking
 
 # RL hyperparameters
-ALPHA = 0.30                          # Fixed learning rate for TD(0)
+ALPHA = 0.30                          # Learning rate (alpha) for TD(0)
+Q_ALPHA = 0.15                        # Learning rate (alpha) for Q-learning
 DISCOUNT = 0.98                       # Discount factor (gamma) for all learners
 INITIAL_Q = 5.0                       # Optimistic initial Q(s, a) for unvisited pairs
+EPSILON = 0.25                        # Starting epsilon-greedy exploration rate for Q-learning
+EPSILON_DECAY = 0.96                  # Per-episode multiplier applied to epsilon during training
 
 # Environment geometry and state discretization
-BIN_SIZE = 16                         # Pixel bucket width for getState() and flapRule()
+BIN_SIZE = 8                          # Shared pixel bucket width for getState(), flapRule(), and QLearningAgent
 SCREEN_SIZE = (288, 512)              # Standard Flappy Bird canvas (width, height) in pixels
 BIRD_X = int(SCREEN_SIZE[0] * 0.2)    # Bird's fixed horizontal x-coordinate (pipes scroll left)
 
@@ -109,13 +113,14 @@ BIRD_X = int(SCREEN_SIZE[0] * 0.2)    # Bird's fixed horizontal x-coordinate (pi
 
 
 def getOffsets(observation):
-    """Extract raw pixel offsets to the next uncleared pipe and the bird's vertical velocity.
+    """
+    Extract raw pixel offsets to the next uncleared pipe and the bird's vertical velocity.
 
     Returns:
         tuple[float, float, int]: `(dx, dy, velocity)` in screen coordinates (y increases down):
-        - `dx`: horizontal pixels from bird's front edge to pipe's left edge (negative inside pipe)
-        - `dy`: vertical clearance from bird's feet to lower pipe's top lip (positive = above lip)
-        - `velocity`: vertical speed in pixels/frame (negative = rising, positive = falling)
+- `dx`: horizontal pixels from bird's front edge to pipe's left edge (negative inside pipe)
+- `dy`: vertical clearance from bird's feet to lower pipe's top lip (positive = above lip)
+- `velocity`: vertical speed in pixels/frame (negative = rising, positive = falling)
     """
     # Pipes appear left-to-right at indices 0, 3, and 6; select the first pipe whose
     # right edge has not yet cleared the bird's left edge.
@@ -129,9 +134,10 @@ def getOffsets(observation):
 
 
 def getState(observation):
-    """Discretize raw offsets into the 16-pixel tabular state used by TD(0), Direct Eval, and flapRule.
+    """
+    Turn raw offsets into the 8-pixel states used by TD(0), Direct Eval, and flapRule.
 
-    Uses ceil for dy so clearances <= 0 px map to bin <= 0 and 1..16 px map to bin 1,
+    Uses ceil for dy so clearances <= 0 px map to bin <= 0 and 1..16 px map to bins 1..2,
     aligning the bin boundary with the <= 16 px threshold in flapRule().
     """
     dx, dy, velocity = getOffsets(observation)
@@ -139,32 +145,34 @@ def getState(observation):
 
 
 def flapRule(state):
-    """Fixed deterministic policy evaluated by TD(0) and Direct Evaluation.
+    """
+    Fixed deterministic policy evaluated by TD(0) and Direct Evaluation.
 
     Returns 1 (flap) when clearance above the lower pipe is at most 16 px
-    (dy_bin <= 1) and downward speed is at least 4 px/frame; otherwise 0 (idle).
+    (dy_bin <= 2) and downward speed is at least 4 px/frame; otherwise 0 (idle).
     """
-    if state[1] * BIN_SIZE <= 16 and state[2] >= 4:
-        return 1
-    return 0
+    return int(state[1] <= 2 and state[2] >= 4)
 
 
 class TDAgent:
-    """Online tabular TD(0) policy evaluation for a fixed policy."""
+    """Online tabular TD(0) value learning for a fixed policy (policy evaluation)."""
 
     def __init__(self):
         self.values = Counter()  # Sparse V(s) table; unseen states default to 0.0
 
     def update(self, state, action, nextState, reward):
-        """Apply one TD(0) backup: V(s) <- V(s) + ALPHA * (r + DISCOUNT * V(s') - V(s)).
+        """
+        Fold one transition into V(s) as a running average:
+            sample = r + DISCOUNT * V(s')
+            V(s)   <- (1 - ALPHA) * V(s) + ALPHA * sample
 
         Accepts `action` (unused) to match the callback signature of QLearningAgent.update.
         """
         # Terminal/truncated transitions (nextState is None) have no future value to bootstrap.
-        td_sample = reward
+        sample = reward
         if nextState is not None:
-            td_sample += DISCOUNT * self.values[nextState]
-        self.values[state] += ALPHA * (td_sample - self.values[state])
+            sample += DISCOUNT * self.values[nextState]
+        self.values[state] = (1 - ALPHA) * self.values[state] + ALPHA * sample
 
 
 class DirectEvaluationAgent:
@@ -175,7 +183,8 @@ class DirectEvaluationAgent:
         self.visits = Counter()  # Total visit count N(s) across completed episodes
 
     def finishEpisode(self, history):
-        """Update V(s) for every state visit in an episode from its true discounted return.
+        """
+        Update V(s) for every state visit in an episode from its true discounted return.
 
         Args:
             history: Chronological list of `(state, reward)` pairs recorded during one flight.
@@ -191,22 +200,26 @@ class DirectEvaluationAgent:
 
 
 class QLearningAgent:
-    """Off-policy tabular Q-learning with action-specific keys, per-episode policy snapshots,
-    optimistic initialization, and visit-based step-size decay.
+    """
+    Off-policy tabular Q-learning (sample-based Q-value iteration) with action-specific keys,
+    optimistic initial values, and epsilon-greedy exploration on the current Q-values.
     """
 
     def __init__(self):
-        self.q_values = {}             # Live Q-table updated after every frame
-        self.play_values = {}          # Per-episode frozen copy used by getAction() during flight
-        self.visits = Counter()        # Per-key visit count used to decay the learning rate
+        self.q_values = {}             # Q(s, a) table updated after every frame
         self.rng = random.Random(11)   # Dedicated RNG for reproducible exploration and tie-breaking
-        self.epsilon = 0.25            # Current epsilon-greedy exploration probability
+        self.epsilon = EPSILON         # Current epsilon-greedy exploration probability
 
     def getKeys(self, observation):
-        """Encode an observation as a pair of action-specific Q-table keys: `(idle_key, flap_key)`.
+        """
+        Encode an observation as a pair of action-specific Q-table keys: `(idle_key, flap_key)`.
 
-        Splits horizontal proximity into 4 pipe phases and uses 8-pixel height buckets
-        clamped to [-8, 18] to keep the table compact while preserving gap precision.
+        Both keys use the pipe phase and a clearance height in 8-pixel bins clamped to [-8, 18]
+        to keep the table compact. They differ in how they treat velocity:
+        - Idling keeps the bird's momentum, so the idle height is the clearance projected
+          2 frames ahead (dy - 2 * velocity), and the idle key also includes coarse velocity.
+        - Flapping resets vertical speed, so the flap height is the current clearance and
+          the flap key ignores velocity.
         """
         dx, dy, velocity = getOffsets(observation)
         # 4 horizontal zones via bisect_left((-48, 0, 48), dx):
@@ -214,49 +227,46 @@ class QLearningAgent:
         # 2: near approach (0 < dx <= 48) | 3: far approach (dx > 48)
         phase = bisect_left((-48, 0, 48), dx)
 
-        # Idling keeps current velocity, so project clearance 2 frames ahead (falling velocity
-        # reduces dy) and include coarse velocity (velocity // 2).
-        idle_height = min(18, max(-8, math.floor((dy - 2 * velocity) / 8)))
+        # Idling for 2 frames moves the bird about 2 * velocity px (down when velocity > 0),
+        # changing the clearance by that much; gravity adds ~3 px more, under half a bin.
+        idle_height = min(18, max(-8, math.floor((dy - 2 * velocity) / BIN_SIZE)))
+        flap_height = min(18, max(-8, math.floor(dy / BIN_SIZE)))
+        return (phase, idle_height, velocity // 2), (phase, flap_height)
 
-        # Flapping immediately overwrites vertical speed, so incoming velocity is collapsed to 0
-        # to share flap experience across different approach speeds.
-        flap_height = min(18, max(-8, math.floor(dy / 8)))
-        return (phase, idle_height, velocity // 2, 0), (phase, flap_height, 0, 1)
-
-    def startEpisode(self, epsilon):
-        """Snapshot the current Q-table for acting and set the episode's exploration rate.
-
-        Freezing `play_values` for one flight prevents mid-episode policy oscillation
-        while `q_values` continues learning online at every step.
-        """
-        self.play_values = self.q_values.copy()
-        self.epsilon = epsilon
+    def getQValue(self, key):
+        """Return Q(s, a) for one action-specific key; unvisited pairs read as optimistic INITIAL_Q."""
+        return self.q_values.get(key, INITIAL_Q)
 
     def getAction(self, keys):
-        """Select 0 (idle) or 1 (flap) epsilon-greedily from `play_values` with random tie-breaks."""
-        idle = self.play_values.get(keys[0], INITIAL_Q)
-        flap = self.play_values.get(keys[1], INITIAL_Q)
+        """
+        Choose 0 (idle) or 1 (flap) epsilon-greedily from the current Q-values.
+
+        Every frame, flip a coin: with probability epsilon act randomly, otherwise act on the
+        current policy argmax_a Q(s, a), breaking ties randomly.
+        """
+        idle, flap = self.getQValue(keys[0]), self.getQValue(keys[1])
         if self.rng.random() < self.epsilon or idle == flap:
             return self.rng.randrange(2)
         return int(flap > idle)
 
     def update(self, keys, action, nextKeys, reward):
-        """Apply one off-policy Q-learning backup to `q_values` with a visit-decayed step size."""
-        # Bootstrap from the greedy next action in the live Q-table (off-policy target).
-        target = reward
+        """
+        Fold one transition into Q(s, a) as a running average:
+            sample  = r + DISCOUNT * max_a' Q(s', a')
+            Q(s, a) <- (1 - Q_ALPHA) * Q(s, a) + Q_ALPHA * sample
+        """
+        # Off-policy: the sample uses the best next action, whatever action is actually taken next.
+        # Terminal/truncated transitions (nextKeys is None) have no future value to bootstrap.
+        sample = reward
         if nextKeys is not None:
-            target += DISCOUNT * max(self.q_values.get(nextKeys[0], INITIAL_Q),
-                                     self.q_values.get(nextKeys[1], INITIAL_Q))
+            sample += DISCOUNT * max(self.getQValue(nextKeys[0]), self.getQValue(nextKeys[1]))
         key = keys[action]
-        self.visits[key] += 1
-        # Step size starts near 0.4 and decays as 1 / sqrt(1 + visits / 20) to dampen noise.
-        rate = 0.4 / math.sqrt(1 + self.visits[key] / 20)
-        old = self.q_values.get(key, INITIAL_Q)
-        self.q_values[key] = old + rate * (target - old)
+        self.q_values[key] = (1 - Q_ALPHA) * self.getQValue(key) + Q_ALPHA * sample
 
 
 def runEpisode(env, seed, getAction, update=None, history=None, encode=getState):
-    """Run one deterministic Flappy Bird episode for any policy and state encoder.
+    """
+    Run one deterministic Flappy Bird episode for any policy and state encoder.
 
     Args:
         env: Headless Gymnasium Flappy Bird environment.
@@ -317,9 +327,9 @@ def runLearning():
             direct.finishEpisode(history)
 
             # Part 2 - Train Q-Learning on the Same Layout
-            # Snapshot Q-values for this flight and apply inverse-quadratic epsilon decay
-            # (0.25 at episode 1 to ~0.0006 at episode 1,000).
-            q_agent.startEpisode(0.25 / (1 + (episode - 1) / 50) ** 2)
+            # Lower epsilon over time: exponential decay from 0.25 at episode 1 to ~0.004
+            # at episode 100, effectively 0 after ~150 episodes.
+            q_agent.epsilon = EPSILON * EPSILON_DECAY ** (episode - 1)
             q_scores.append(runEpisode(env, seed, q_agent.getAction, q_agent.update, encode=q_agent.getKeys))
 
             if episode % block_size == 0 or episode == EPISODES:
@@ -333,14 +343,12 @@ def runLearning():
         print(f"Fixed rule  {mean(fixed_scores):.2f}    Q-learning  {mean(q_scores):.2f}")
         print(f"Q-learning passed {sum(q_scores)} pipes and scored in {sum(s > 0 for s in q_scores)} games.")
         start_keys = q_agent.getKeys(opening)
-        print(f"Final Q at the opening state    Idle {q_agent.q_values.get(start_keys[0], INITIAL_Q):.3f}"
-              f"    Flap {q_agent.q_values.get(start_keys[1], INITIAL_Q):.3f}")
+        print(f"Final Q at the opening state    Idle {q_agent.getQValue(start_keys[0]):.3f}"
+              f"    Flap {q_agent.getQValue(start_keys[1]):.3f}")
 
         # Part 3 - Test the Learned Policy on Held-Out Layouts
-        # Copy final Q-values into play_values with epsilon=0.0 (pure greedy), reseed the RNG
-        # for deterministic tie-breaks on unseen states, and omit `update` to freeze Q.
-        q_agent.startEpisode(0.0)
-        q_agent.rng.seed(398)
+        # Act greedily on the final Q-values (epsilon = 0) and omit `update` to freeze Q.
+        q_agent.epsilon = 0.0
         test_seeds = range(TEST_SEED, TEST_SEED + TEST_EPISODES)
         print(f"\nMean test pipes on {TEST_EPISODES} fresh layouts (1,000-pipe cap)", flush=True)
         fixed_test = [runEpisode(env, seed, flapRule) for seed in test_seeds]
