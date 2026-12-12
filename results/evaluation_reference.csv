@@ -1,0 +1,4 @@
+bin_size,reference_episodes,reference_states,mean_reference_value
+4,5000,10434,5.9048
+8,5000,3714,5.692
+16,5000,1238,5.5852
