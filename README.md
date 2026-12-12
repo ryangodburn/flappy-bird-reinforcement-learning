@@ -41,8 +41,8 @@ All learners are written from scratch and are tabular. The update rules follow L
 Requires Python 3.10 to 3.13. (pygame has no prebuilt Windows install for Python 3.14 yet. On 3.14, run `python -m pip install pygame-ce gymnasium matplotlib numpy` and then `python -m pip install flappy-bird-gymnasium==0.4.0 --no-deps` in place of the requirements line below.)
 
 ```bash
-git clone TODO: repo URL
-cd TODO: repo folder
+git clone https://github.com/USERNAME/flappy-bird-reinforcement-learning.git
+cd flappy-bird-reinforcement-learning
 python -m pip install -r requirements.txt
 ```
 
