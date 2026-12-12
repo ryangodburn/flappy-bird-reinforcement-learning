@@ -41,7 +41,7 @@ All learners are written from scratch and are tabular. The update rules follow L
 Requires Python 3.10 to 3.13. (pygame has no prebuilt Windows install for Python 3.14 yet. On 3.14, run `python -m pip install pygame-ce gymnasium matplotlib numpy` and then `python -m pip install flappy-bird-gymnasium==0.4.0 --no-deps` in place of the requirements line below.)
 
 ```bash
-git clone https://github.com/USERNAME/flappy-bird-reinforcement-learning.git
+git clone https://github.com/ryangodburn/flappy-bird-reinforcement-learning.git
 cd flappy-bird-reinforcement-learning
 python -m pip install -r requirements.txt
 ```
@@ -71,45 +71,71 @@ Demo options: `--games N` (default 3) and `--score-limit N` (default 100) end ea
 
 Full tables are in `results/summary.md`, written by `python flappyBirdExperiments.py`.
 
-TODO: paste the key numbers from `results/summary.md` into the tables below.
+**Headline:** Q-learning beat the hand-coded heuristic in 9 of 10 training runs, averaging 329.5 pipes per test game vs. 62.5 for the heuristic and 0 for the random agent. For policy evaluation, Direct Evaluation reached RMSE ≤ 1.0 in 49 episodes on average, while TD(0) at α = 0.30 needed 798.
 
 ### 1. Policy evaluation (8-px bins, 5 seeds)
 
 ![Policy evaluation RMSE](plots/evaluation_rmse.png)
 
-| Learner | RMSE after 4,000 episodes | Episodes to RMSE ≤ 1.0 | Episodes to RMSE ≤ 0.5 |
-|:---|---:|---:|---:|
-| Direct Evaluation | TODO | TODO | TODO |
-| TD(0), α = 0.30 | TODO | TODO | TODO |
-| TD(0), α = 1/N(s) | TODO | TODO | TODO |
+The reference covers 3,714 states visited at least 100 times in 5,000 held-out games. Values are mean ± sample std over 5 seeds.
 
-TODO: 2 to 3 sentences on which one won and why.
+| Learner | RMSE after 100 episodes | RMSE after 4,000 episodes | Episodes to RMSE ≤ 1.0 | Episodes to RMSE ≤ 0.5 |
+|:---|---:|---:|---:|---:|
+| Direct Evaluation | 0.48 ± 0.12 | 0.04 ± 0.01 | 49 ± 10 | 92 ± 19 |
+| TD(0), α = 0.30 | 4.31 ± 0.15 | 0.61 ± 0.02 | 798 ± 35 | not reached |
+| TD(0), α = 1/N(s) | 5.33 ± 0.01 | 4.93 ± 0.01 | not reached | not reached |
+
+Direct Evaluation won clearly. It learns from each episode's full return, so one game updates every state on the path, while TD(0) has to pass value back one frame at a time. TD(0) also levels off around 0.61 and never reaches 0.5, because the binned state isn't fully Markov: states that look the same in the table can lead to different futures, so bootstrapping from V(s′) leaves some bias that DE's full returns don't have. TD with α = 1/N(s) barely moved: its step size shrinks so fast that the early, badly wrong bootstrapped targets keep their weight forever.
 
 ### 2. Control (10 seeds, 100 held-out layouts)
 
 ![Control test scores](plots/control_test_pipes.png)
 ![Learning curves](plots/control_learning_curves.png)
 
-| Agent | Mean test pipes | Worst to best seed | Seeds above heuristic |
-|:---|---:|---:|---:|
-| Random agent | TODO | TODO | n/a |
-| Heuristic π | TODO | TODO | n/a |
-| Q-learning | TODO | TODO | TODO |
-| SARSA | TODO | TODO | TODO |
+Each seed trains for 1,000 games, then plays the same 100 held-out layouts greedily (ε = 0).
 
-TODO: 2 to 3 sentences, including how on-policy SARSA compares with off-policy Q-learning.
+| Agent | Mean test pipes | Median seed | Worst to best seed | Seeds above heuristic | Test games at 1,000 cap |
+|:---|---:|---:|---:|---:|---:|
+| Random agent | 0.0 ± 0.0 | 0.0 | 0.0 to 0.0 | 0 of 10 | 0 of 1,000 |
+| Heuristic π | 62.5 | 62.5 | 62.5 | n/a | 0 of 100 |
+| Q-learning | 329.5 ± 317.9 | 176.9 | 54.6 to 1,000.0 | 9 of 10 | 177 of 1,000 |
+| SARSA | 207.8 ± 274.8 | 128.4 | 42.9 to 961.0 | 7 of 10 | 98 of 1,000 |
 
-### 3. Sensitivity
+Q-learning met the main objective: starting from an empty table, it beat the heuristic in 9 of 10 runs, and its median run scored almost 3 times the heuristic. Results vary a lot between runs, though, with the worst seed at 54.6 and the best clearing all 100 test games at the cap. Off-policy Q-learning also beat on-policy SARSA in mean, median and number of wins. A likely reason is that SARSA learns the value of the ε-greedy policy it's following, including its random flaps, which makes it more cautious, while Q-learning learns the greedy policy that's actually used at test time.
+
+### 3. Sensitivity (one factor at a time)
 
 ![Sensitivity, evaluation](plots/sensitivity_evaluation.png)
 ![Sensitivity, Q-learning](plots/sensitivity_q_learning.png)
 
-TODO: 2 to 3 sentences on the effects of α and bin size.
+| TD(0) α (8-px bins) | RMSE after 1,000 | RMSE after 4,000 | Episodes to RMSE ≤ 1.0 |
+|:---|---:|---:|---:|
+| 0.05 | 3.57 ± 0.07 | 1.25 ± 0.04 | not reached |
+| 0.15 | 1.67 ± 0.07 | 0.61 ± 0.01 | 1,610 ± 65 |
+| 0.30 | 0.78 ± 0.03 | 0.61 ± 0.02 | 798 ± 35 |
+| 0.50 | 0.65 ± 0.02 | 0.62 ± 0.02 | 484 ± 30 |
+
+| Bin size (TD α = 0.30) | States | DE final RMSE | TD final RMSE | DE episodes to ≤ 1.0 | TD episodes to ≤ 1.0 |
+|:---|---:|---:|---:|---:|---:|
+| 4 px | 10,434 | 0.04 ± 0.00 | 0.36 ± 0.02 | 80 ± 13 | 2,230 ± 84 |
+| 8 px | 3,714 | 0.04 ± 0.01 | 0.61 ± 0.02 | 49 ± 10 | 798 ± 35 |
+| 16 px | 1,238 | 0.04 ± 0.01 | 0.93 ± 0.02 | 26 ± 3 | 522 ± 16 |
+
+| Q-learning setting | Mean test pipes | Median seed | Seeds above heuristic |
+|:---|---:|---:|---:|
+| α = 0.05, 8 px | 138.3 ± 111.1 | 86.5 | 9 of 10 |
+| α = 0.15, 8 px (default) | 329.5 ± 317.9 | 176.9 | 9 of 10 |
+| α = 0.30, 8 px | 165.1 ± 183.1 | 113.4 | 7 of 10 |
+| α = 0.50, 8 px | 194.7 ± 262.6 | 97.4 | 6 of 10 |
+| α = 0.15, 4 px | 200.5 ± 198.6 | 130.9 | 8 of 10 |
+| α = 0.15, 16 px | 144.9 ± 264.0 | 78.9 | 6 of 10 |
+
+For TD(0), a larger α reaches the 1.0 target sooner, but α = 0.15 to 0.50 all end at the same error of about 0.61, so α mainly changes speed, not where TD ends up. Bin size changes the gap between DE and TD more than α does. Smaller bins lower TD's final error (0.93 → 0.61 → 0.36) because finer states are closer to Markov, but they also mean more states to fill in, so TD takes longer to get there. DE reaches about 0.04 at every bin size. For Q-learning, the default α = 0.15 with 8-px bins gave the best mean and median, but most of the differences between settings are smaller than the run-to-run spread (see Limitations).
 
 ## Limitations
 
-- **Seed-to-seed spread is large.** At the default settings, single Q-learning seeds ranged from about 55 to 1,000 test pipes, so the 10-seed average is itself uncertain by roughly 100 pipes. Differences between α and bin-size settings are mostly within that noise.
-- **Score cap.** Strong Q-learning runs hit the 1,000-pipe limit, so test score can't separate them further. Reaching the cap is also treated as the end of the episode, with no bootstrapping.
+- **Seed-to-seed spread is large.** At the default settings, single Q-learning seeds ranged from 54.6 to 1,000 test pipes, so the 10-seed average is itself uncertain by roughly 100 pipes. Differences between α and bin-size settings are mostly within that noise.
+- **Score cap.** Strong Q-learning runs hit the 1,000-pipe limit (177 of 1,000 test games at the default setting), so test score can't separate them further. Reaching the cap is also treated as the end of the episode, with no bootstrapping.
 - **DE has a built-in advantage.** The Monte Carlo reference is computed the same way as Direct Evaluation, just on more games, so DE converges to it by construction. TD converges to the fixed point of the binned state space, which isn't exactly Markov, so it keeps some bias.
 - **Different state for control.** Q-learning uses its own action-specific keys rather than the (Δx, Δy, v_y) bins used for policy evaluation.
 - **γ and crash penalty not swept.** The proposal listed these, but the professor's feedback marked them as optional, so we kept the sensitivity study to α and bin size and used the environment's default rewards and γ = 0.98.
