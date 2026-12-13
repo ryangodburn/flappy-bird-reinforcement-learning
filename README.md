@@ -149,7 +149,7 @@ For TD(0), a larger α reaches the 1.0 target sooner, but α = 0.15 to 0.50 all 
 | `flappyBirdDemo.py` | Saves a trained Q-table and plays agents on screen for the demo |
 | `requirements.txt` | Python dependencies |
 | `results/`, `plots/` | Output of the full experiment |
-| TODO: slides file name | Slides used in the video |
+| `Reinforcement_Learning_in_Flappy_Bird.pptx` | Slides used in the video |
 
 ## Credits
 
