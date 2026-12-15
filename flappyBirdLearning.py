@@ -1,64 +1,62 @@
-"""Train and evaluate tabular policies in the Flappy Bird environment.
+"""Learn when to flap and estimate the return of a fixed policy.
 
-Run this module to follow one training run. Direct Evaluation and TD(0)
-estimate the return from following the fixed flap rule. Q-learning plays
-a separate game on each of the same layouts and learns when to flap.
-The experiment runner also tests SARSA and repeats the comparisons
-with different seeds, learning rates and bin widths.
-
-Each frame takes one action. Idle (0) lets gravity act on the bird.
-Flap (1) sets its vertical speed to -9 pixels per frame. The environment
-awards 0.1 for survival and 1.0 for passing a pipe. Touching the ceiling
-costs 0.5 and crashing costs 1.0. The score counts pipes, while the
-learners use discounted rewards.
+Actions are idle (0) and flap (1). The environment returns one reward per
+frame. A flight's score counts pipes, while the agents learn from rewards.
+Run this module to follow one training run and its held-out test.
 """
 
 import math
+import os
 import random
 from bisect import bisect_left
 from collections import Counter
 from statistics import mean
-import flappy_bird_gymnasium  # Importing the package registers FlappyBird-v0.
+
+os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
+
 import gymnasium
 from flappy_bird_gymnasium.envs.constants import PIPE_WIDTH, PLAYER_HEIGHT, PLAYER_WIDTH
 
+# Each run uses separate seeds for layouts and action selection.
+EPISODES = 1000
+FIRST_SEED = 1_110_000
+TEST_SEED = 6_310_000
+TEST_EPISODES = 100
+SCORE_LIMIT = 1000
+EXPLORE_SEED = 11
 
-# The same training and test layouts are available to every policy.
-EPISODES = 1000                       # Games in one control run
-FIRST_SEED = 1_110_000                # First layout in the training sequence
-TEST_SEED = 6_310_000                 # Start of the separate test sequence
-TEST_EPISODES = 100                   # Layouts reserved for scoring a frozen policy
-SCORE_LIMIT = 1000                    # Stop a game once the bird clears this many pipes.
+# A constant reward of 0.1 per frame has a discounted value of 5.
+ALPHA = 0.30
+# TD(0) uses ALPHA for state predictions. Both controllers use Q_ALPHA for action values.
+Q_ALPHA = 0.15
+DISCOUNT = 0.98
+# The survival estimate solves Q = 0.1 + DISCOUNT * Q.
+INITIAL_Q = 5.0
+EPSILON = 0.25
+EPSILON_DECAY = 0.96
 
-# Default weights, initial estimates and exploration schedule
-ALPHA = 0.30                          # Fraction of the TD error applied to V(s)
-Q_ALPHA = 0.15                        # Fraction of the prediction error applied to Q(s, a)
-DISCOUNT = 0.98                       # Weight on a reward one frame farther away
-INITIAL_Q = 5.0                       # Survival alone is worth 0.1 / (1 - 0.98).
-EPSILON = 0.25                        # Chance of sampling a random move in game one
-EPSILON_DECAY = 0.96                  # Keep 96% of that chance after each game.
-EXPLORE_SEED = 11                     # Seed for action choices, independent of pipe placement
-
-# Distances use pixels. Vertical speed uses pixels per frame.
-BIN_SIZE = 8                          # Width of one interval in each position table
-SCREEN_SIZE = (288, 512)              # Width followed by height
-BIRD_X = int(SCREEN_SIZE[0] * 0.2)    # Pipes move past a fixed player position.
-FLAP_CLEARANCE = 16                   # Maximum clearance for a flap under the fixed rule
-FLAP_SPEED = 4                        # Minimum fall speed for the same flap
-HEIGHT_RANGE = (-64, 144)             # Map more extreme clearances to the nearest endpoint.
-
-
-# Each of the first three groups of observations describes one pipe pair.
-# Groups start at 0, 3 and 6 in order from left to right. Within each group
-# the entries give x, the bottom of the upper pipe and the top of the lower
-# pipe. The last three entries give the bird's top edge, speed and tilt.
+# Positions use pixels and speeds use pixels per frame.
+BIN_SIZE = 8
+SCREEN_SIZE = (288, 512)
+# The bird stays one fifth of the screen width from the left as pipes move past it.
+BIRD_X = int(SCREEN_SIZE[0] * 0.2)
+FLAP_CLEARANCE = 16
+FLAP_SPEED = 4
+HEIGHT_RANGE = (-64, 144)
 
 
-def makeEnv():
-    """Open a game without a display and request positions in screen coordinates."""
-    # The offset calculation subtracts sprite sizes in pixels from the observations.
-    return gymnasium.make("FlappyBird-v0", render_mode=None, use_lidar=False, normalize_obs=False,
-                          screen_size=SCREEN_SIZE, score_limit=SCORE_LIMIT, disable_env_checker=True)
+def makeEnv(scoreLimit=SCORE_LIMIT, renderMode=None):
+    """Use the same pixel observations for training, tests and optional playback."""
+    # Raw pixel coordinates let the encoders account for the bird and pipe widths.
+    return gymnasium.make(
+        "FlappyBird-v0",
+        render_mode=renderMode,
+        use_lidar=False,
+        normalize_obs=False,
+        screen_size=SCREEN_SIZE,
+        score_limit=scoreLimit,
+        disable_env_checker=True,
+    )
 
 
 def getOffsets(observation):
@@ -70,11 +68,13 @@ def getOffsets(observation):
     below it when dy is positive. Screen y increases downward, so a fall
     has positive speed and reduces the clearance.
     """
-    # Skip a pipe only after its far edge passes the back of the bird.
+    # Three (x, gap top, gap bottom) triples precede the bird's y, speed and tilt.
+    # A pipe remains relevant until its far edge clears the back of the bird.
     for pipe_index in (0, 3, 6):
         pipe_x = float(observation[pipe_index])
         if pipe_x + PIPE_WIDTH > BIRD_X:
             dx = pipe_x - (BIRD_X + PLAYER_WIDTH)
+            # The lower edge of the bird is one sprite height below its observed y coordinate.
             dy = float(observation[pipe_index + 2]) - (float(observation[9]) + PLAYER_HEIGHT)
             return dx, dy, int(observation[10])
     raise ValueError("The observation is missing the next pipe.")
@@ -101,10 +101,10 @@ def flapRule(state, binSize=BIN_SIZE):
 
 
 class RandomAgent:
-    """Provide a baseline that gives both moves the same chance on every frame."""
+    """Choose idle or flap with equal probability on each frame."""
 
     def __init__(self, seed=EXPLORE_SEED):
-        self.rng = random.Random(seed)   # Keep these draws independent of the learners.
+        self.rng = random.Random(seed)
 
     def getAction(self, state):
         """Draw a move without consulting the observation."""
@@ -112,26 +112,28 @@ class RandomAgent:
 
 
 class TDAgent:
-    """Estimate the return under a fixed policy with one TD step per frame."""
+    """Estimate the return under a fixed policy with one TD(0) step per frame."""
 
     def __init__(self, alpha=ALPHA, decay=False):
-        self.values = Counter()  # A missing entry predicts zero.
-        self.visits = Counter()  # Count each visit, including repeats in one game.
-        self.alpha = alpha       # Weight of a new target in the fixed-rate version
-        self.decay = decay       # If enabled, give all past targets equal weight.
+        # A missing Counter entry gives an unseen state a value of zero.
+        self.values = Counter()
+        self.visits = Counter()
+        self.alpha = alpha
+        self.decay = decay
+
+    def learningRate(self, state):
+        """Return the step size for the latest visit, or the first if still unseen."""
+        return 1 / max(1, self.visits[state]) if self.decay else self.alpha
 
     def update(self, state, action, nextState, reward):
-        """Move the prediction toward the reward plus the discounted next value.
-
-        The episode loop passes the action to every learner. This table
-        stores one value per state, so the action does not select an entry.
-        """
-        # On the last frame the immediate reward is the entire target.
+        """Bootstrap from the next state unless the flight ends on this frame."""
+        # The fixed rule chooses the action, so all visits to this state inform the same V(s).
         sample = reward
         if nextState is not None:
             sample += DISCOUNT * self.values[nextState]
+        # Count this visit first so the decaying rate starts at 1, then falls to 1/2 and 1/3.
         self.visits[state] += 1
-        alpha = 1 / self.visits[state] if self.decay else self.alpha
+        alpha = self.learningRate(state)
         self.values[state] = (1 - alpha) * self.values[state] + alpha * sample
 
 
@@ -139,8 +141,8 @@ class DirectEvaluationAgent:
     """Estimate state values from the returns observed on completed flights."""
 
     def __init__(self):
-        self.values = Counter()  # Mean of the returns following each state
-        self.visits = Counter()  # Number of returns in each mean
+        self.values = Counter()
+        self.visits = Counter()
 
     def finishEpisode(self, history):
         """Include every visit in this flight, even if a state occurs several times.
@@ -148,12 +150,12 @@ class DirectEvaluationAgent:
         The recorder stores (state, reward) pairs in the order the bird
         encountered them. Each reward follows the move made in that state.
         """
-        # Work backward to reuse the return from the next frame in a single pass.
+        # Walking backward computes every return in one pass.
         direct_return = 0.0
         for state, reward in reversed(history):
             direct_return = reward + DISCOUNT * direct_return
             self.visits[state] += 1
-            # Update the average without storing the returns of past games.
+            # Weighting return n by 1/n gives every visit equal weight in the mean.
             self.values[state] += (direct_return - self.values[state]) / self.visits[state]
 
 
@@ -166,11 +168,12 @@ class QLearningAgent:
     """
 
     def __init__(self, alpha=Q_ALPHA, binSize=BIN_SIZE, seed=EXPLORE_SEED):
-        self.q_values = {}               # Only visited keys take up space.
-        self.rng = random.Random(seed)   # Use one stream for exploration and ties.
-        self.epsilon = EPSILON           # The caller adjusts this before each game.
-        self.alpha = alpha               # Weight assigned to each new target
-        self.bin_size = binSize          # Pixels per interval on the vertical axis
+        self.q_values = {}
+        # Exploration and tie breaking share a stream independent of the pipe layout.
+        self.rng = random.Random(seed)
+        self.epsilon = EPSILON
+        self.alpha = alpha
+        self.bin_size = binSize
 
     def getKeys(self, observation):
         """Build the idle and flap keys in action order.
@@ -179,26 +182,19 @@ class QLearningAgent:
         ahead at the current speed and group nearby speeds together. A flap
         resets speed, so its key only needs the current height and pipe phase.
 
-        For example, with dx = 24, dy = 14, speed = 4 and 8-pixel bins,
-        the projected clearance is 6 pixels. The keys are (2, 0, 2) for
-        idle and (2, 1) for flap. Their lengths keep them distinct in the
-        same dictionary.
-
-        The size of the idle table depends on how speeds are grouped. At the
-        default width, four phases and 27 heights give 108 positions. Keeping all
-        20 speeds from -9 to 10 would allow 2,160 keys. Floor division by two
-        gives 11 speed bins from -5 to 5 and cuts that upper bound to 1,188.
+        A two-element flap key cannot collide with a three-element idle key.
         """
         dx, dy, velocity = getOffsets(observation)
         # As a pipe moves left, the phase falls from 3 to 0. The bird is
         # close at dx <= 48, entering at dx <= 0 and leaving at dx <= -48.
         phase = bisect_left((-48, 0, 48), dx)
 
-        # Clamp after converting the limits to bins. At the default width
-        # both heights range from -8 to 18, including the endpoints.
+        # Clamping groups rare clearances outside the useful range.
         low, high = HEIGHT_RANGE[0] // self.bin_size, HEIGHT_RANGE[1] // self.bin_size
+        # At a fall speed of 4, a clearance of 14 projects to 6 pixels after two frames.
         idle_height = min(high, max(low, math.floor((dy - 2 * velocity) / self.bin_size)))
         flap_height = min(high, max(low, math.floor(dy / self.bin_size)))
+        # Action 0 selects the idle key and action 1 selects the flap key.
         return (phase, idle_height, velocity // 2), (phase, flap_height)
 
     def getQValue(self, key):
@@ -212,6 +208,7 @@ class QLearningAgent:
         epsilon set to zero, either move can win a tie.
         """
         idle, flap = self.getQValue(keys[0]), self.getQValue(keys[1])
+        # Exploration samples from both moves, so it can still choose the greedy action.
         if self.rng.random() < self.epsilon or idle == flap:
             return self.rng.randrange(2)
         return int(flap > idle)
@@ -221,15 +218,12 @@ class QLearningAgent:
         return max(self.getQValue(nextKeys[0]), self.getQValue(nextKeys[1]))
 
     def update(self, keys, action, nextKeys, reward):
-        """Update only the entry for the move the bird just made.
-
-        The target includes the next value discounted by one frame.
-        The subclass supplies its own rule for choosing that value.
-        """
-        # A crash and a game stopped at the score limit both end the return.
+        """Update the chosen action using the method's next-value rule."""
         sample = reward
         if nextKeys is not None:
+            # Q-learning takes the maximum here. Sarsa supplies the value of its sampled move.
             sample += DISCOUNT * self.getNextValue(nextKeys)
+        # Only the move that earned the reward receives a learning step.
         key = keys[action]
         self.q_values[key] = (1 - self.alpha) * self.getQValue(key) + self.alpha * sample
 
@@ -237,18 +231,19 @@ class QLearningAgent:
 class SarsaAgent(QLearningAgent):
     """Train on the move the policy selects for the next frame.
 
-    Remembering the move keeps an exploratory choice in the trajectory
-    that produced the SARSA target.
+    The action in the Sarsa target must be the action taken on the next
+    frame, even if exploration selected it.
     """
 
     def __init__(self, alpha=Q_ALPHA, binSize=BIN_SIZE, seed=EXPLORE_SEED):
         super().__init__(alpha, binSize, seed)
-        self.next_action = None   # Pending move for the following frame
+        self.next_action = None
 
     def getAction(self, keys):
         """Use the pending move, or draw one if the episode has just begun."""
         if self.next_action is None:
             return super().getAction(keys)
+        # Consume the pending choice once so a later frame cannot reuse it.
         action, self.next_action = self.next_action, None
         return action
 
@@ -268,7 +263,7 @@ def runEpisode(env, seed, getAction, update=None, history=None, encode=getState)
 
     When supplied, update receives the state, move, next state and reward
     after every frame. Leave it out to test a frozen table. Pass a list
-    as history to collect (state, reward) pairs for Direct Evaluation.
+    as history to collect (state, reward) pairs for direct evaluation.
     Both hooks can follow the same flight.
     """
     observation, _ = env.reset(seed=seed)
@@ -276,15 +271,39 @@ def runEpisode(env, seed, getAction, update=None, history=None, encode=getState)
     while True:
         action = getAction(state)
         observation, reward, terminated, truncated, info = env.step(action)
-        # Signal the end of a game before the learner handles its final reward.
+        # A crash or a score limit ends the return, so neither has a successor value.
         next_state = None if terminated or truncated else encode(observation)
         if update is not None:
             update(state, action, next_state, reward)
         if history is not None:
+            # Credit this reward to the state where the bird chose the action.
             history.append((state, reward))
         if next_state is None:
             return info["score"]
         state = next_state
+
+
+def trainAndTest(agent, firstSeed, episodes, testEpisodes, progress=None):
+    """Train a controller, freeze its table and score it on the shared test layouts."""
+    training = []
+    with makeEnv() as env:
+        for episode in range(1, episodes + 1):
+            # Decay once per game so a long flight and a short flight each count as one step.
+            agent.epsilon = EPSILON * EPSILON_DECAY ** (episode - 1)
+            score = runEpisode(
+                env, firstSeed + episode - 1, agent.getAction, agent.update, encode=agent.getKeys
+            )
+            training.append(score)
+            if progress is not None:
+                progress(episode, agent.epsilon, score)
+
+        # Zero epsilon stops exploration. Omitting the update callback freezes the table.
+        agent.epsilon = 0.0
+        tests = [
+            runEpisode(env, seed, agent.getAction, encode=agent.getKeys)
+            for seed in range(TEST_SEED, TEST_SEED + testEpisodes)
+        ]
+    return training, tests
 
 
 def runLearning():
@@ -294,54 +313,66 @@ def runLearning():
     q_agent = QLearningAgent()
     fixed_scores, q_scores = [], []
     block_start = 0
-    block_size = max(1, EPISODES // 10)  # Aim for ten reports, even on short schedules.
+    block_size = max(1, EPISODES // 10)
 
     with makeEnv() as env:
-        # Use one opening position for every value comparison in the log.
+        # Track the same state even when the opening pipe changes.
         opening, _ = env.reset(seed=FIRST_SEED)
         tracked_state = getState(opening)
-        print(f"Pipe columns are means over each range. Both V columns track state {tracked_state}.")
-        print("   Episodes  Fixed pipes   Q pipes   TD(0) V  Direct V")
+        print(f"Pipe columns are means over each range. Both value columns track state {tracked_state}.")
+        print("   Episodes  Fixed pipes   Q pipes     TD(0)    Direct")
 
         for episode in range(1, EPISODES + 1):
             seed = FIRST_SEED + episode - 1
 
-            # Play the fixed rule once. TD learns during the flight and
-            # Direct Evaluation gets the same rewards in the recorded history.
+            # Both estimators learn from the same flight.
             history = []
             fixed_scores.append(runEpisode(env, seed, flapRule, td.update, history))
             direct.finishEpisode(history)
 
-            # Replay this layout under Q-learning. By episode 100 the
-            # chance of an exploratory move has fallen to about 0.004.
+            # Q-learning plays its own flight on the same layout.
             q_agent.epsilon = EPSILON * EPSILON_DECAY ** (episode - 1)
-            q_scores.append(runEpisode(env, seed, q_agent.getAction, q_agent.update, encode=q_agent.getKeys))
+            q_scores.append(
+                runEpisode(env, seed, q_agent.getAction, q_agent.update, encode=q_agent.getKeys)
+            )
 
+            # Pipe scores cover this block. Value estimates use all visits so far.
             if episode % block_size == 0 or episode == EPISODES:
-                print(f"{block_start + 1:5d}-{episode:<5d} {mean(fixed_scores[block_start:]):10.2f}"
-                      f"  {mean(q_scores[block_start:]):8.2f}  {td.values[tracked_state]:8.3f}"
-                      f"  {direct.values[tracked_state]:8.3f}", flush=True)
+                print(
+                    f"{block_start + 1:5d}-{episode:<5d} {mean(fixed_scores[block_start:]):10.2f}"
+                    f"  {mean(q_scores[block_start:]):8.2f}  {td.values[tracked_state]:8.3f}"
+                    f"  {direct.values[tracked_state]:8.3f}",
+                    flush=True,
+                )
                 block_start = episode
 
-        # Compare overall scores and inspect both choices on the opening frame.
         print(f"\nMean training pipes over {EPISODES} games")
         print(f"Fixed rule  {mean(fixed_scores):.2f}    Q-learning  {mean(q_scores):.2f}")
-        print(f"Q-learning passed {sum(q_scores)} pipes and scored in {sum(s > 0 for s in q_scores)} games.")
+        print(
+            f"Q-learning passed {sum(q_scores)} pipes and scored in {sum(s > 0 for s in q_scores)} games."
+        )
         start_keys = q_agent.getKeys(opening)
-        print(f"Final Q at the opening state    Idle {q_agent.getQValue(start_keys[0]):.3f}"
-              f"    Flap {q_agent.getQValue(start_keys[1]):.3f}")
+        print(
+            f"Opening action values    Idle {q_agent.getQValue(start_keys[0]):.3f}"
+            f"    Flap {q_agent.getQValue(start_keys[1]):.3f}"
+        )
 
-        # Reserve the next set of layouts for the final comparison. With
-        # no update callback, the same Q-table serves all test games.
+        # A greedy policy with no update callback keeps its table fixed during testing.
         q_agent.epsilon = 0.0
         random_agent = RandomAgent()
         test_seeds = range(TEST_SEED, TEST_SEED + TEST_EPISODES)
-        print(f"\nMean test pipes on {TEST_EPISODES} fresh layouts ({SCORE_LIMIT:,}-pipe cap)", flush=True)
+        print(
+            f"\nMean test pipes on {TEST_EPISODES} fresh layouts ({SCORE_LIMIT:,}-pipe cap)", flush=True
+        )
         random_test = [runEpisode(env, seed, random_agent.getAction) for seed in test_seeds]
         fixed_test = [runEpisode(env, seed, flapRule) for seed in test_seeds]
-        q_test = [runEpisode(env, seed, q_agent.getAction, encode=q_agent.getKeys) for seed in test_seeds]
-        print(f"Random  {mean(random_test):.2f}    Fixed rule  {mean(fixed_test):.2f}"
-              f"    Greedy Q-learning  {mean(q_test):.2f}")
+        q_test = [
+            runEpisode(env, seed, q_agent.getAction, encode=q_agent.getKeys) for seed in test_seeds
+        ]
+        print(
+            f"Random  {mean(random_test):.2f}    Fixed rule  {mean(fixed_test):.2f}"
+            f"    Greedy Q-learning  {mean(q_test):.2f}"
+        )
 
 
 if __name__ == "__main__":
