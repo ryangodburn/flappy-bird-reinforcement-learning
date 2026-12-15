@@ -3,7 +3,7 @@
 **CSCI 6660 · Artificial Intelligence · University of New Haven**
 **Team:** Ryan Godburn and Yung Brinney
 
-**Video demo:** TODO: add YouTube link
+**Video demo:** https://www.youtube.com/watch?v=Mvhv9xya9b8
 
 ## Problem and objectives
 
